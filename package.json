@@ -2,19 +2,20 @@
     "name": "tesla-superchargers",
     "version": "1.0.0",
     "description": "",
-    "main": "updater.js",
+    "main": "tesla-superchargers.js",
     "scripts": {
         "render-page": "mkdir -p public && node tesla-superchargers render-page public/index.html"
     },
     "author": "",
     "license": "ISC",
+    "engines": {
+        "node": ">=26"
+    },
     "dependencies": {
-        "commander": "^11.1.0",
-        "ejs": "^3.1.10",
-        "got": "^13.0.0",
-        "hpagent": "^1.2.0"
+        "commander": "^15.1.0",
+        "ejs": "^7.0.2"
     },
     "devDependencies": {
-        "standard": "^17.0.0"
+        "standard": "^17.1.2"
     }
 }

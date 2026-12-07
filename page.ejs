@@ -5,10 +5,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Tesla supercharger prices</title>
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bulma@0/css/bulma.min.css">
-  <link href="https://cdn.jsdelivr.net/npm/tabulator-tables@5/dist/css/tabulator.min.css" rel="stylesheet">
-  <link href="https://cdn.jsdelivr.net/npm/tabulator-tables@5/dist/css/tabulator_bulma.min.css" rel="stylesheet">
-  <script type="text/javascript" src="https://cdn.jsdelivr.net/npm/tabulator-tables@5/dist/js/tabulator.min.js"></script>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bulma@1/css/bulma.min.css">
+  <link href="https://cdn.jsdelivr.net/npm/tabulator-tables@6/dist/css/tabulator.min.css" rel="stylesheet">
+  <link href="https://cdn.jsdelivr.net/npm/tabulator-tables@6/dist/css/tabulator_bulma.min.css" rel="stylesheet">
+  <script type="text/javascript" src="https://cdn.jsdelivr.net/npm/tabulator-tables@6/dist/js/tabulator.min.js"></script>
 </head>
 
 <body>
@@ -55,16 +55,24 @@
 
     // Format the price in a row with a background color representing the price (green = cheap, red = expensive)
     const moneyFormatter = (cell, params) => {
-      const value = cell.getValue()
+      const rates = cell.getValue()
+      const values = Array.isArray(rates) ? rates : [rates]
+      const numericValue = values.reduce((sum, r) => sum + r, 0) / values.length
       const type = params.type
-      const currency = cell.getRow().getData().prices[type].currency
+      const priceInfo = cell.getRow().getData().prices[type]
+      const currency = priceInfo.currency
+      const metric = priceInfo.metric === 'min' ? 'min' : 'kWh'
       const averagePrice = averagePrices[type][currency]
       const minPrice = averagePrice * 0.8 // 20% cheaper than average
       const maxPrice = averagePrice * 1.2 // 20% more expensive than average
-      const color = colorGradientReversed[Math.min(Math.floor((value - minPrice) / ((maxPrice - minPrice) / colorGradient.length)), colorGradient.length - 1)] || colorGradientReversed[0]
+      const index = Math.max(0, Math.min(Math.floor((numericValue - minPrice) / ((maxPrice - minPrice) / colorGradient.length)), colorGradient.length - 1))
+      const color = colorGradientReversed[index] || colorGradientReversed[0]
       cell.getElement().style.backgroundColor = color
       cell.getElement().style.color = '#fff'
-      return `${value} ${currency} / kWh`
+      const minRate = Math.min(...values)
+      const maxRate = Math.max(...values)
+      const displayValue = minRate === maxRate ? `${minRate}` : `${minRate} - ${maxRate}`
+      return `${displayValue} ${currency} / ${metric}`
     }
 
     const table = new Tabulator('#table', {

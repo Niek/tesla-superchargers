@@ -1,32 +1,177 @@
+/* global fetch AbortSignal */
 const { writeFile, readFile } = require('node:fs/promises')
+const { randomUUID } = require('node:crypto')
+const { setTimeout: delay } = require('node:timers/promises')
 const { program } = require('commander')
 const { renderFile } = require('ejs')
-const { HttpsProxyAgent } = require('hpagent')
 
-const domain = 'https://akamai-apigateway-charging-ownership.tesla.com'
+const domain = 'https://apigateway-charging-bff.tesla.com'
+const RETRYABLE_STATUS_CODES = new Set([408, 413, 429, 500, 502, 503, 504, 521, 522, 524])
+const MAX_RETRIES = 3
 
-// To use a proxy, set environment variable HTTP_PROXY like this: http://user:password@host:port
-const apiCall = async (url, json, token) => {
-  const { got } = await import('got')
-
-  try {
-    return await got.post(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Linux)',
-        'Content-Type': 'application/json; charset=utf-8',
-        Authorization: `Bearer ${token}`
-      },
-      retry: {
-        methods: ['GET', 'POST'],
-        limit: 5
-      },
-      json,
-      ...(process.env.HTTP_PROXY ? { agent: { https: new HttpsProxyAgent({ keepAlive: true, keepAliveMsecs: 1000, maxSockets: 256, maxFreeSockets: 256, scheduling: 'lifo', proxy: process.env.HTTP_PROXY }) } } : {})
-    }).json()
-  } catch (e) {
-    console.error(`Error calling API: ${e.message}`)
-    return {}
+const GET_SITE_LIST_QUERY = `query getSiteList($siteFilter: SiteFilterInput!) {
+  chargingNetwork {
+    siteList(siteFilter: $siteFilter) {
+      ... on SiteBase {
+        name
+        localizedSiteName
+        locationGUID
+        trtId
+        maxPowerKw
+        totalStalls
+        siteType
+        accessType
+        centroid {
+          latitude
+          longitude
+        }
+      }
+    }
   }
+}`
+
+const GET_SITE_BY_ID_QUERY = `query getSiteById($siteId: SiteIdInput!, $vehicleMakeType: VehicleMakeType!) {
+  chargingNetwork {
+    site(siteId: $siteId) {
+      pricing(vehicleMakeType: $vehicleMakeType) {
+        userRates {
+          ...ChargingActiveRateFragment
+        }
+        memberRates {
+          ...ChargingActiveRateFragment
+        }
+        hasMembershipPricing
+        hasMSPPricing
+      }
+    }
+  }
+}
+
+fragment ChargingActiveRateFragment on ChargingActiveRate {
+  activePricebook {
+    charging {
+      currencyCode
+      rates
+      uom
+      touRates {
+        enabled
+        activeRatesByTime {
+          startTime
+          endTime
+          rates
+        }
+      }
+    }
+  }
+}`
+
+const reportError = (message) => {
+  if (process.env.GITHUB_ACTIONS) {
+    console.error(`::error::${message}`)
+  } else {
+    console.error(message)
+  }
+}
+
+// To use a proxy, run with NODE_USE_ENV_PROXY=1 (or --use-env-proxy) and set HTTP_PROXY / HTTPS_PROXY, e.g.:
+// NODE_USE_ENV_PROXY=1 HTTPS_PROXY=http://user:password@host:port node tesla-superchargers.js ...
+const apiCall = async (url, json, token) => {
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    const requestId = randomUUID()
+
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'User-Agent': 'TeslaV4/4542 CFNetwork/3860.100.1 Darwin/25.0.0',
+          'X-Tesla-User-Agent': 'TeslaApp/4.60.0/07b1bbdf9/ios/26.0',
+          'Content-Type': 'application/json',
+          Accept: '*/*',
+          'Accept-Language': 'en',
+          'X-Request-Id': requestId,
+          'X-Txid': requestId,
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify(json),
+        signal: AbortSignal.timeout(30000)
+      })
+
+      if (!response.ok) {
+        if (attempt < MAX_RETRIES && RETRYABLE_STATUS_CODES.has(response.status)) {
+          const retryAfterSeconds = Number(response.headers.get('retry-after'))
+          const waitMs = Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+            ? Math.min(retryAfterSeconds * 1000, 30000)
+            : Math.min(1000 * (2 ** attempt), 10000)
+          await delay(waitMs)
+          continue
+        }
+
+        const err = new Error(`HTTP ${response.status} (${response.statusText}): POST ${url}`)
+        err.statusCode = response.status
+        throw err
+      }
+
+      const data = await response.json()
+
+      if (Array.isArray(data?.errors) && data.errors.length > 0 && !data.data) {
+        const errorMessages = data.errors.map(err => err.message || JSON.stringify(err)).join('; ')
+        const err = new Error(`GraphQL error: ${errorMessages}`)
+        err.graphqlErrors = data.errors
+        throw err
+      }
+
+      return data
+    } catch (e) {
+      if (e.statusCode || e.graphqlErrors) {
+        throw e
+      }
+
+      if (attempt < MAX_RETRIES) {
+        await delay(Math.min(1000 * (2 ** attempt), 10000))
+        continue
+      }
+
+      const detail = e.cause?.message ? `${e.message} (${e.cause.message})` : e.message
+      throw new Error(detail, { cause: e })
+    }
+  }
+}
+
+const extractRate = (rateGroup) => {
+  const charging = rateGroup?.activePricebook?.charging
+  if (!charging) return null
+
+  let rates = Array.isArray(charging.rates)
+    ? charging.rates.filter(rate => typeof rate === 'number' && !Number.isNaN(rate))
+    : []
+
+  if (rates.length === 0 && charging.touRates?.enabled && Array.isArray(charging.touRates.activeRatesByTime)) {
+    const touRates = charging.touRates.activeRatesByTime
+      .flatMap(slot => Array.isArray(slot.rates) ? slot.rates : [])
+      .filter(rate => typeof rate === 'number' && !Number.isNaN(rate))
+    if (touRates.length > 0) {
+      rates = touRates
+    }
+  }
+
+  if (rates.length === 0 || !charging.currencyCode) return null
+
+  return {
+    rates,
+    currency: charging.currencyCode,
+    metric: charging.uom || 'kwh'
+  }
+}
+
+const extractPricing = (pricing) => {
+  if (!pricing) return null
+
+  const user = extractRate(pricing.userRates)
+  const member = extractRate(pricing.memberRates) || user
+
+  if (!user || !member) return null
+
+  return { user, member }
 }
 
 // Render the JSON file to a HTML page
@@ -36,25 +181,29 @@ const renderPage = async (filename) => {
     // Remove the id
     .map(([id, supercharger]) => supercharger)
     // Filter out the superchargers without prices
-    .filter(charger => charger.prices)
+    .filter(charger => charger.prices?.user?.rates?.length > 0 && charger.prices?.member?.rates?.length > 0)
     // Sort by name
     .sort((a, b) => a.name.localeCompare(b.name))
 
+  if (superchargers.length === 0) {
+    const message = 'No superchargers with valid pricing found in superchargers-with-pricing.json; refusing to render an empty page.'
+    reportError(message)
+    throw new Error(message)
+  }
+
   // Get all prices per currency
   const pricesPerCurrency = superchargers.reduce((acc, supercharger) => {
-    const currency = supercharger.prices.user.currency
+    const userCurrency = supercharger.prices.user.currency
+    const memberCurrency = supercharger.prices.member.currency
     const ratesUser = supercharger.prices.user.rates
     const ratesMember = supercharger.prices.member.rates
 
-    // Initialize the currency if needed
-    if (!acc.user[currency] || !acc.member[currency]) {
-      acc.user[currency] = []
-      acc.member[currency] = []
-    }
+    if (!acc.user[userCurrency]) acc.user[userCurrency] = []
+    if (!acc.member[memberCurrency]) acc.member[memberCurrency] = []
 
     // Add the rates
-    acc.user[currency].push(...ratesUser)
-    acc.member[currency].push(...ratesMember)
+    acc.user[userCurrency].push(...ratesUser)
+    acc.member[memberCurrency].push(...ratesMember)
 
     return acc
   }, { user: {}, member: {} })
@@ -75,109 +224,211 @@ const renderPage = async (filename) => {
   const page = await renderFile('page.ejs', { superchargers, averagePrices, rendered }, { async: true })
   await writeFile(filename, page)
 
-  console.log(`Rendered ${filename}`)
+  console.log(`Rendered ${filename} with ${superchargers.length} superchargers`)
 }
 
-const getSuperchargers = async (token) => {
+const getSuperchargers = async (token, options = {}) => {
   const superchargers = {}
-  const promises = []
+  const tasks = []
+  let failedCalls = 0
+  let firstError = null
+  let authError = null
 
   const start = [40, -5]
   const stop = [60, 15]
 
-  // TODO: use https://www.tesla.com/cua-api/tesla-locations instead as a basis
-
-  for (let latitude = start[0]; latitude < stop[0]; latitude += 1) {
-    for (let longitude = start[1]; longitude < stop[1]; longitude += 1) {
-      promises.push(async function () {
-        const entries = await apiCall(`${domain}/graphql?operationName=GetNearbyChargingSites`,
-          {
-            query: 'query GetNearbyChargingSites($args: GetNearbyChargingSitesRequestType!) { charging { nearbySites(args: $args) { sitesAndDistances { ...ChargingNearbySitesFragment } } } } fragment ChargingNearbySitesFragment on ChargerSiteAndDistanceType { activeOutages { message } availableStalls { value } centroid { ...EnergySvcCoordinateTypeFields } drivingDistanceMiles { value } entryPoint { ...EnergySvcCoordinateTypeFields } haversineDistanceMiles { value } id { text } localizedSiteName { value } maxPowerKw { value } totalStalls { value } siteType accessType } fragment EnergySvcCoordinateTypeFields on EnergySvcCoordinateType { latitude longitude }',
-            variables: {
-              args: {
-                userLocation: { latitude, longitude },
-                northwestCorner: { latitude: latitude + 1, longitude: longitude - 1 },
-                southeastCorner: { latitude: latitude - 1, longitude: longitude + 1 },
-                openToNonTeslasFilter: { value: false },
-                languageCode: 'en',
-                countryCode: 'US'
+  for (let latitude = start[0] + 1; latitude < stop[0]; latitude += 2) {
+    for (let longitude = start[1] + 1; longitude < stop[1]; longitude += 2) {
+      tasks.push(async () => {
+        if (authError) return
+        try {
+          const response = await apiCall(
+            `${domain}/api/graphql?deviceLanguage=en&deviceCountry=US&ttpLocale=en_US&operationName=getSiteList&screen=charging_nt_site_selection_screen`,
+            {
+              operationName: 'getSiteList',
+              query: GET_SITE_LIST_QUERY,
+              variables: {
+                siteFilter: {
+                  userLocation: { latitude, longitude },
+                  northwestCorner: { latitude: latitude + 1, longitude: longitude - 1 },
+                  southeastCorner: { latitude: latitude - 1, longitude: longitude + 1 },
+                  filters: [
+                    {
+                      name: 'siteType',
+                      type: 'CHECKBOX',
+                      value: {
+                        '3rdPartyDestinationChargers': false,
+                        privateDestinationChargers: false,
+                        superchargerTeslaOnly: false,
+                        teslaDestinationChargers: false
+                      }
+                    }
+                  ],
+                  experience: 'NTSLA'
+                }
+              }
+            },
+            token
+          )
+          const sites = response?.data?.chargingNetwork?.siteList
+          if (Array.isArray(sites)) {
+            for (const entry of sites) {
+              if (!entry?.locationGUID || entry.siteType !== 'SITE_TYPE_SUPERCHARGER') continue
+              superchargers[entry.locationGUID] = {
+                location: entry.centroid,
+                locationGUID: entry.locationGUID,
+                ...(entry.trtId !== undefined && entry.trtId !== null ? { trtId: entry.trtId } : {}),
+                name: entry.localizedSiteName || entry.name,
+                power: entry.maxPowerKw,
+                stalls: entry.totalStalls,
+                type: entry.siteType,
+                access: entry.accessType
               }
             }
-          },
-          token)
-        if (entries.data && entries.data.charging && entries.data.charging.nearbySites && entries.data.charging.nearbySites.sitesAndDistances) {
-          for (const entry of entries.data.charging.nearbySites.sitesAndDistances) {
-            superchargers[entry.id.text] = {
-              location: entry.centroid,
-              name: entry.localizedSiteName.value,
-              power: entry.maxPowerKw.value,
-              stalls: entry.totalStalls.value,
-              type: entry.siteType,
-              access: entry.accessType
-            }
           }
+        } catch (e) {
+          failedCalls += 1
+          if (!firstError) firstError = e
+          if (e.statusCode === 401 || (e.statusCode === 403 && Object.keys(superchargers).length === 0)) {
+            authError = e
+          }
+          console.error(`Error calling getSiteList (${latitude}, ${longitude}): ${e.message}`)
         }
       })
     }
   }
 
-  console.log(`Calling the nearby chargers API ${promises.length} times...`)
+  console.log(`Calling the site list API ${tasks.length} times...`)
 
-  await executeInChunk(promises, 15)
+  await executeInChunk(tasks, 5, 150, () => Boolean(authError))
 
-  console.log(`Found ${Object.keys(superchargers).length} superchargers`)
-
-  await writeFile('superchargers.json', JSON.stringify(superchargers, replacer, 2))
-}
-
-const getPrices = async (token) => {
-  const superchargers = JSON.parse(await readFile('superchargers.json'))
-
-  const promises = []
-  for (const id of Object.keys(superchargers)) {
-    promises.push(async function () {
-      const prices = await apiCall(`${domain}/graphql?operationName=GetChargingSitePricing`,
-        {
-          query: 'query GetChargingSitePricing($siteId: String!, $deviceCountry: String!, $deviceLanguage: String!, $upselling: Boolean) { charging { sitePricing( siteId: $siteId deviceCountry: $deviceCountry deviceLanguage: $deviceLanguage upselling: $upselling ) { userRates { ...ChargingSiteRatesFragment } memberRates { ...ChargingSiteRatesFragment } } } } fragment ChargingSiteRatesFragment on ChargingSiteRatesType { charging { uom rates currencyCode programType priceBookID vehicleMakeType } parking { uom rates currencyCode programType priceBookID vehicleMakeType } }',
-          variables: {
-            siteId: id,
-            deviceLanguage: 'en',
-            deviceCountry: 'US'
-          }
-        },
-        token)
-      if (prices.data && prices.data && prices.data.charging && prices.data.charging.sitePricing) {
-        superchargers[id].prices = {
-          user: {
-            rates: prices.data.charging.sitePricing.userRates.charging.rates,
-            currency: prices.data.charging.sitePricing.userRates.charging.currencyCode,
-            metric: prices.data.charging.sitePricing.userRates.charging.uom
-          },
-          member: {
-            rates: prices.data.charging.sitePricing.memberRates.charging.rates,
-            currency: prices.data.charging.sitePricing.memberRates.charging.currencyCode,
-            metric: prices.data.charging.sitePricing.memberRates.charging.uom
-          }
-        }
-      }
-    })
+  if (authError) {
+    const message = `Aborting charger update due to authentication/authorization error: ${authError.message}`
+    reportError(message)
+    throw authError
   }
 
-  console.log(`Calling the pricing API ${promises.length} times...`)
+  const foundCount = Object.keys(superchargers).length
+  console.log(`Found ${foundCount} superchargers (${failedCalls} failed API calls)`)
 
-  await executeInChunk(promises, 10)
+  if (foundCount === 0) {
+    const message = `Found 0 superchargers (${failedCalls}/${tasks.length} calls failed${firstError ? `; first error: ${firstError.message}` : ''}). Refusing to overwrite superchargers.json.`
+    reportError(message)
+    throw new Error(message)
+  }
 
-  console.log(`Updated ${Object.keys(superchargers).length} superchargers`)
-
-  await writeFile('superchargers-with-pricing.json', JSON.stringify(superchargers, replacer, 2))
+  if (!options.dryRun) {
+    await writeFile('superchargers.json', JSON.stringify(superchargers, replacer, 2))
+    console.log(`Wrote superchargers.json (${foundCount} superchargers)`)
+  }
 }
 
-// Execute a list of promises in batches of chunkSize
-const executeInChunk = async (promises, chunkSize) => {
-  for (let i = 0; i < promises.length; i += chunkSize) {
-    const chunk = promises.slice(i, i + chunkSize)
+const getPrices = async (token, options = {}) => {
+  const superchargers = JSON.parse(await readFile('superchargers.json'))
+  const allIds = Object.keys(superchargers)
+  const limit = options.limit ? Math.min(Number(options.limit), allIds.length) : allIds.length
+  const ids = allIds.slice(0, limit)
+  const minSuccessRate = options.minSuccessRate !== undefined ? Number(options.minSuccessRate) : 0.5
+
+  let updatedCount = 0
+  let emptyCount = 0
+  let failedCount = 0
+  let firstError = null
+  let firstEmptySample = null
+  let authError = null
+
+  const tasks = ids.map((id) => async () => {
+    if (authError) return
+    const charger = superchargers[id]
+    const locationGUID = charger.locationGUID || id
+
+    try {
+      const response = await apiCall(
+        `${domain}/api/graphql?deviceLanguage=en&deviceCountry=US&ttpLocale=en_US&operationName=getSiteById&screen=supercharging_nt_site_details_screen`,
+        {
+          operationName: 'getSiteById',
+          query: GET_SITE_BY_ID_QUERY,
+          variables: {
+            siteId: {
+              byLocationGUID: {
+                locationGUID,
+                programType: 'PTSCH'
+              }
+            },
+            vehicleMakeType: 'NTSLA'
+          }
+        },
+        token
+      )
+
+      const extracted = extractPricing(response?.data?.chargingNetwork?.site?.pricing)
+      if (extracted) {
+        superchargers[id].prices = extracted
+        updatedCount += 1
+      } else {
+        emptyCount += 1
+        if (!firstEmptySample) {
+          firstEmptySample = { id, locationGUID, response }
+        }
+      }
+    } catch (e) {
+      failedCount += 1
+      if (!firstError) firstError = e
+      if (e.statusCode === 401 || (e.statusCode === 403 && updatedCount === 0)) {
+        authError = e
+      }
+      console.error(`Error fetching pricing for ${id} (${charger.name}): ${e.message}`)
+    }
+  })
+
+  console.log(`Calling the pricing API ${tasks.length} times...`)
+
+  await executeInChunk(tasks, 5, 150, () => Boolean(authError))
+
+  if (authError) {
+    const message = `Pricing update failed with authentication/authorization error: ${authError.message}. Refusing to overwrite superchargers-with-pricing.json.`
+    reportError(message)
+    throw authError
+  }
+
+  const successRate = ids.length > 0 ? updatedCount / ids.length : 0
+  console.log(`Pricing summary: ${updatedCount}/${ids.length} updated (${(successRate * 100).toFixed(1)}%), ${emptyCount} empty, ${failedCount} failed`)
+
+  if (firstEmptySample && updatedCount === 0) {
+    console.error(`Sample empty response for ${firstEmptySample.id}: ${JSON.stringify(firstEmptySample.response).slice(0, 500)}`)
+  }
+
+  if (updatedCount === 0 || successRate < minSuccessRate) {
+    const details = [
+      `only ${updatedCount}/${ids.length} (${(successRate * 100).toFixed(1)}%) superchargers received pricing`,
+      `minimum required is ${(minSuccessRate * 100).toFixed(0)}%`,
+      `${emptyCount} returned empty pricing`,
+      `${failedCount} failed with errors`
+    ]
+    if (firstError) details.push(`first error: ${firstError.message}`)
+    const message = `Pricing update failed: ${details.join('; ')}. Refusing to overwrite superchargers-with-pricing.json.`
+    reportError(message)
+    throw new Error(message)
+  }
+
+  if (!options.dryRun) {
+    await writeFile('superchargers-with-pricing.json', JSON.stringify(superchargers, replacer, 2))
+    console.log(`Wrote superchargers-with-pricing.json (${updatedCount} superchargers with pricing)`)
+  } else {
+    console.log(`Dry run complete (${updatedCount} superchargers with pricing; file not written)`)
+  }
+}
+
+// Execute a list of promise-returning tasks in batches of chunkSize
+const executeInChunk = async (tasks, chunkSize, delayMs = 0, shouldStop = () => false) => {
+  for (let i = 0; i < tasks.length; i += chunkSize) {
+    if (shouldStop()) break
+    const chunk = tasks.slice(i, i + chunkSize)
     console.log(`Calls ${i}-${i + chunk.length}...`)
     await Promise.all(chunk.map(f => f()))
+    if (delayMs > 0 && i + chunkSize < tasks.length && !shouldStop()) {
+      await delay(delayMs)
+    }
   }
 }
 
@@ -192,20 +443,37 @@ const replacer = (key, value) =>
       }, {})
     : value
 
-program
-  .name('tesla-superchargers')
-  .description('Tesla superchargers updater')
+if (require.main === module) {
+  program
+    .name('tesla-superchargers')
+    .description('Tesla superchargers updater')
 
-program.command('update-chargers')
-  .argument('<api-token>', 'Tesla API token')
-  .action(async (token) => { await getSuperchargers(token) })
+  program.command('update-chargers')
+    .argument('<api-token>', 'Tesla API token')
+    .option('--dry-run', 'Fetch without writing superchargers.json')
+    .action(async (token, options) => { await getSuperchargers(token, options) })
 
-program.command('update-prices')
-  .argument('<api-token>', 'Tesla API token')
-  .action(async (token) => { await getPrices(token) })
+  program.command('update-prices')
+    .argument('<api-token>', 'Tesla API token')
+    .option('--limit <count>', 'Only query the first N superchargers (for testing)')
+    .option('--min-success-rate <ratio>', 'Minimum fraction of chargers that must receive pricing (default: 0.5)', '0.5')
+    .option('--dry-run', 'Fetch without writing superchargers-with-pricing.json')
+    .action(async (token, options) => { await getPrices(token, options) })
 
-program.command('render-page')
-  .argument('<filename>', 'HTML file to render')
-  .action(async (filename) => { await renderPage(filename) })
+  program.command('render-page')
+    .argument('<filename>', 'HTML file to render')
+    .action(async (filename) => { await renderPage(filename) })
 
-program.parse()
+  program.parseAsync().catch((err) => {
+    console.error(err.message)
+    process.exit(1)
+  })
+}
+
+module.exports = {
+  extractRate,
+  extractPricing,
+  renderPage,
+  getSuperchargers,
+  getPrices
+}

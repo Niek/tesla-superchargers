@@ -7,27 +7,37 @@ on:
         description: 'API token'
         required: true
 
+permissions:
+  contents: write
+  issues: write
+
 jobs:
-  deploy:
-    name: Build and deploy GH pages
+  update-prices:
+    name: Update Supercharger prices
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
 
       - name: Setup Node
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v7
         with:
-          node-version: '18'
+          node-version: '26'
+          cache: 'npm'
 
       - name: Install npm dependencies
         run: npm ci
 
       - name: Update prices
-        run: node tesla-superchargers update-prices ${{ github.event.inputs.token }}
+        env:
+          TESLA_TOKEN: ${{ inputs.token }}
+          NODE_USE_ENV_PROXY: '1'
+        run: |
+          echo "::add-mask::$TESLA_TOKEN"
+          node tesla-superchargers update-prices "$TESLA_TOKEN"
 
       - name: Commit changes back to repo
-        uses: EndBug/add-and-commit@v9
+        uses: EndBug/add-and-commit@v11
         with:
           message: "Updated pricing data"
           add: "*.json"
@@ -37,3 +47,36 @@ jobs:
         with:
           workflow: Render pages
           token: ${{ secrets.PAT }}
+
+      - name: Close open failure alert issue on recovery
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          EXISTING_ISSUE=$(gh issue list --state open --label "pricing-failure" --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING_ISSUE" ]; then
+            gh issue close "$EXISTING_ISSUE" --comment "Pricing update succeeded again in workflow run: $RUN_URL"
+          fi
+
+      - name: Notify on pricing update failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          echo "::error::Supercharger pricing update failed. See $RUN_URL"
+          EXISTING_ISSUE=$(gh issue list --state open --label "pricing-failure" --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING_ISSUE" ]; then
+            gh issue comment "$EXISTING_ISSUE" --body "Pricing update failed again in workflow run: $RUN_URL"
+          else
+            gh label create "pricing-failure" --color "d73a4a" --description "Automated alert when pricing updates fail" --force
+            gh issue create \
+              --title "Supercharger pricing update failed" \
+              --label "pricing-failure" \
+              --body "The **Update prices** GitHub Actions workflow failed on $(date -u '+%Y-%m-%d %H:%M UTC').
+
+          See the failed run for details: $RUN_URL
+
+          Existing pricing data was preserved and not overwritten."
+          fi
