@@ -1,8 +1,7 @@
-/* global fetch AbortSignal */
 const { writeFile, readFile } = require('node:fs/promises')
 const { randomUUID } = require('node:crypto')
 const { setTimeout: delay } = require('node:timers/promises')
-const { program } = require('commander')
+const { parseArgs } = require('node:util')
 const { renderFile } = require('ejs')
 
 const domain = 'https://apigateway-charging-bff.tesla.com'
@@ -195,13 +194,11 @@ const extractPricing = (pricing) => {
 // Render the JSON file to a HTML page
 const renderPage = async (filename) => {
   // Load the JSON file
-  const superchargers = Object.entries(JSON.parse(await readFile('superchargers-with-pricing.json')))
-    // Remove the id
-    .map(([id, supercharger]) => supercharger)
+  const superchargers = Object.values(JSON.parse(await readFile('superchargers-with-pricing.json')))
     // Filter out the superchargers without prices
     .filter(charger => charger.prices?.user?.rates?.length > 0 && charger.prices?.member?.rates?.length > 0)
     // Sort by name
-    .sort((a, b) => a.name.localeCompare(b.name))
+    .toSorted((a, b) => a.name.localeCompare(b.name))
 
   if (superchargers.length === 0) {
     const message = 'No superchargers with valid pricing found in superchargers-with-pricing.json; refusing to render an empty page.'
@@ -227,12 +224,12 @@ const renderPage = async (filename) => {
   }, { user: {}, member: {} })
 
   // Calculate the average price per currency
-  const averagePrices = Object.entries(pricesPerCurrency).reduce((acc, [type, currencies]) => {
-    acc[type] = Object.entries(currencies).reduce((acc, [currency, rates]) => {
-      acc[currency] = rates.reduce((acc, rate) => acc + rate, 0) / rates.length
-      return acc
+  const averagePrices = Object.entries(pricesPerCurrency).reduce((byType, [type, currencies]) => {
+    byType[type] = Object.entries(currencies).reduce((byCurrency, [currency, rates]) => {
+      byCurrency[currency] = rates.reduce((sum, rate) => sum + rate, 0) / rates.length
+      return byCurrency
     }, {})
-    return acc
+    return byType
   }, {})
 
   // Calculate current date and time
@@ -269,7 +266,8 @@ const getSuperchargers = async (token, options = {}) => {
   }
 
   let level = 0
-  while (queue.length > 0 && !authError) {
+  while (queue.length > 0) {
+    if (authError) break
     const nextQueue = []
     console.log(`Quadtree level ${level}: querying ${queue.length} tiles...`)
 
@@ -485,38 +483,73 @@ const executeInChunk = async (tasks, chunkSize, delayMs = 0, shouldStop = () => 
 }
 
 // For ordering object on keys, see https://gist.github.com/davidfurlong/463a83a33b70a3b6618e97ec9679e490
-const replacer = (key, value) =>
-  value instanceof Object && !(value instanceof Array)
+const replacer = (_key, value) =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
     ? Object.keys(value)
-      .sort()
-      .reduce((sorted, key) => {
-        sorted[key] = value[key]
+      .toSorted()
+      .reduce((sorted, k) => {
+        sorted[k] = value[k]
         return sorted
       }, {})
     : value
 
+const USAGE = `Usage: tesla-superchargers <command> [options]
+
+Commands:
+  update-chargers <api-token> [--dry-run]
+  update-prices <api-token> [--limit <count>] [--min-success-rate <ratio>] [--dry-run]
+  render-page <filename>
+
+Options:
+  --dry-run                   Fetch without writing output JSON
+  --limit <count>             Only query the first N superchargers (for testing)
+  --min-success-rate <ratio>  Minimum fraction of chargers that must receive pricing (default: 0.5)
+  -h, --help                  Show help`
+
+const runCli = async (argv = process.argv.slice(2)) => {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      'dry-run': { type: 'boolean', default: false },
+      limit: { type: 'string' },
+      'min-success-rate': { type: 'string' },
+      help: { type: 'boolean', short: 'h', default: false }
+    }
+  })
+
+  const [command, arg] = positionals
+
+  if (values.help || !command) {
+    console.log(USAGE)
+    if (!values.help) process.exitCode = 1
+    return
+  }
+
+  switch (command) {
+    case 'update-chargers':
+      if (!arg) throw new Error('Missing required argument: <api-token>')
+      await getSuperchargers(arg, { dryRun: values['dry-run'] })
+      break
+    case 'update-prices':
+      if (!arg) throw new Error('Missing required argument: <api-token>')
+      await getPrices(arg, {
+        dryRun: values['dry-run'],
+        limit: values.limit,
+        minSuccessRate: values['min-success-rate']
+      })
+      break
+    case 'render-page':
+      if (!arg) throw new Error('Missing required argument: <filename>')
+      await renderPage(arg)
+      break
+    default:
+      throw new Error(`Unknown command: ${command}\n\n${USAGE}`)
+  }
+}
+
 if (require.main === module) {
-  program
-    .name('tesla-superchargers')
-    .description('Tesla superchargers updater')
-
-  program.command('update-chargers')
-    .argument('<api-token>', 'Tesla API token')
-    .option('--dry-run', 'Fetch without writing superchargers.json')
-    .action(async (token, options) => { await getSuperchargers(token, options) })
-
-  program.command('update-prices')
-    .argument('<api-token>', 'Tesla API token')
-    .option('--limit <count>', 'Only query the first N superchargers (for testing)')
-    .option('--min-success-rate <ratio>', 'Minimum fraction of chargers that must receive pricing (default: 0.5)', '0.5')
-    .option('--dry-run', 'Fetch without writing superchargers-with-pricing.json')
-    .action(async (token, options) => { await getPrices(token, options) })
-
-  program.command('render-page')
-    .argument('<filename>', 'HTML file to render')
-    .action(async (filename) => { await renderPage(filename) })
-
-  program.parseAsync().catch((err) => {
+  runCli().catch((err) => {
     console.error(err.message)
     process.exit(1)
   })
@@ -527,5 +560,6 @@ module.exports = {
   extractPricing,
   renderPage,
   getSuperchargers,
-  getPrices
+  getPrices,
+  runCli
 }

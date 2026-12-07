@@ -4,6 +4,7 @@
     "description": "",
     "main": "tesla-superchargers.js",
     "scripts": {
+        "lint": "oxlint --deny-warnings",
         "render-page": "mkdir -p public && node tesla-superchargers render-page public/index.html"
     },
     "author": "",
@@ -12,10 +13,9 @@
         "node": ">=26"
     },
     "dependencies": {
-        "commander": "^15.1.0",
         "ejs": "^7.0.2"
     },
     "devDependencies": {
-        "standard": "^17.1.2"
+        "oxlint": "^1.97.0"
     }
 }
