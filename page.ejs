@@ -6,9 +6,70 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Tesla supercharger prices</title>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bulma@1/css/bulma.min.css">
-  <link href="https://cdn.jsdelivr.net/npm/tabulator-tables@6/dist/css/tabulator.min.css" rel="stylesheet">
   <link href="https://cdn.jsdelivr.net/npm/tabulator-tables@6/dist/css/tabulator_bulma.min.css" rel="stylesheet">
   <script type="text/javascript" src="https://cdn.jsdelivr.net/npm/tabulator-tables@6/dist/js/tabulator.min.js"></script>
+  <style>
+    .tabulator,
+    .tabulator .tabulator-tableholder .tabulator-table {
+      background-color: var(--bulma-scheme-main);
+      color: var(--bulma-text);
+    }
+
+    .tabulator .tabulator-header {
+      background-color: var(--bulma-scheme-main);
+      color: var(--bulma-text-strong);
+      border-color: var(--bulma-border);
+    }
+
+    .tabulator .tabulator-header .tabulator-col {
+      background-color: var(--bulma-scheme-main);
+    }
+
+    .tabulator .tabulator-header .tabulator-col.tabulator-sortable.tabulator-col-sorter-element:hover {
+      background-color: var(--bulma-scheme-main-bis);
+    }
+
+    .tabulator .tabulator-header .tabulator-col .tabulator-col-content .tabulator-col-sorter .tabulator-arrow {
+      border-bottom-color: var(--bulma-text-weak);
+    }
+
+    .tabulator .tabulator-header .tabulator-col[aria-sort="ascending"] .tabulator-col-content .tabulator-col-sorter .tabulator-arrow {
+      border-bottom-color: var(--bulma-text-strong);
+    }
+
+    .tabulator .tabulator-header .tabulator-col[aria-sort="descending"] .tabulator-col-content .tabulator-col-sorter .tabulator-arrow {
+      border-top-color: var(--bulma-text-strong);
+    }
+
+    .tabulator .tabulator-header .tabulator-col .tabulator-header-filter input {
+      background-color: var(--bulma-scheme-main-bis);
+      color: var(--bulma-text-strong);
+      border-color: var(--bulma-border);
+      border-radius: var(--bulma-radius-small);
+      padding: 0.35em 0.5em;
+    }
+
+    .tabulator .tabulator-header .tabulator-col .tabulator-header-filter input::placeholder {
+      color: var(--bulma-text-weak);
+    }
+
+    .tabulator-row {
+      background-color: var(--bulma-scheme-main);
+      color: var(--bulma-text);
+    }
+
+    .tabulator-row.tabulator-row-even {
+      background-color: var(--bulma-scheme-main-bis);
+    }
+
+    .tabulator-row.tabulator-selectable:hover {
+      background-color: var(--bulma-scheme-main-ter);
+    }
+
+    .tabulator-row .tabulator-cell {
+      border-color: var(--bulma-border-weak);
+    }
+  </style>
 </head>
 
 <body>
