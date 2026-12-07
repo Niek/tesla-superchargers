@@ -8,6 +8,8 @@ const { renderFile } = require('ejs')
 const domain = 'https://apigateway-charging-bff.tesla.com'
 const RETRYABLE_STATUS_CODES = new Set([408, 413, 429, 500, 502, 503, 504, 521, 522, 524])
 const MAX_RETRIES = 3
+const SITE_LIST_CAP_THRESHOLD = 75
+const MIN_TILE_SIZE_DEG = 0.5
 
 const GET_SITE_LIST_QUERY = `query getSiteList($siteFilter: SiteFilterInput!) {
   chargingNetwork {
@@ -21,6 +23,10 @@ const GET_SITE_LIST_QUERY = `query getSiteList($siteFilter: SiteFilterInput!) {
         totalStalls
         siteType
         accessType
+        address {
+          country
+          countryCode
+        }
         centroid {
           latitude
           longitude
@@ -145,12 +151,23 @@ const extractRate = (rateGroup) => {
     ? charging.rates.filter(rate => typeof rate === 'number' && !Number.isNaN(rate))
     : []
 
-  if (rates.length === 0 && charging.touRates?.enabled && Array.isArray(charging.touRates.activeRatesByTime)) {
-    const touRates = charging.touRates.activeRatesByTime
-      .flatMap(slot => Array.isArray(slot.rates) ? slot.rates : [])
-      .filter(rate => typeof rate === 'number' && !Number.isNaN(rate))
-    if (touRates.length > 0) {
-      rates = touRates
+  let tou
+  if (charging.touRates?.enabled && Array.isArray(charging.touRates.activeRatesByTime)) {
+    const windows = charging.touRates.activeRatesByTime
+      .map(slot => ({
+        start: slot.startTime,
+        end: slot.endTime,
+        rates: Array.isArray(slot.rates)
+          ? slot.rates.filter(rate => typeof rate === 'number' && !Number.isNaN(rate))
+          : []
+      }))
+      .filter(slot => slot.start && slot.end && slot.rates.length > 0)
+
+    if (windows.length > 0) {
+      tou = windows
+      if (rates.length === 0) {
+        rates = windows.flatMap(slot => slot.rates)
+      }
     }
   }
 
@@ -159,7 +176,8 @@ const extractRate = (rateGroup) => {
   return {
     rates,
     currency: charging.currencyCode,
-    metric: charging.uom || 'kwh'
+    metric: charging.uom || 'kwh',
+    ...(tou ? { tou } : {})
   }
 }
 
@@ -229,78 +247,111 @@ const renderPage = async (filename) => {
 
 const getSuperchargers = async (token, options = {}) => {
   const superchargers = {}
-  const tasks = []
+  let totalCalls = 0
   let failedCalls = 0
   let firstError = null
   let authError = null
 
-  const start = [40, -5]
-  const stop = [60, 15]
-
-  for (let latitude = start[0] + 1; latitude < stop[0]; latitude += 2) {
-    for (let longitude = start[1] + 1; longitude < stop[1]; longitude += 2) {
-      tasks.push(async () => {
-        if (authError) return
-        try {
-          const response = await apiCall(
-            `${domain}/api/graphql?deviceLanguage=en&deviceCountry=US&ttpLocale=en_US&operationName=getSiteList&screen=charging_nt_site_selection_screen`,
-            {
-              operationName: 'getSiteList',
-              query: GET_SITE_LIST_QUERY,
-              variables: {
-                siteFilter: {
-                  userLocation: { latitude, longitude },
-                  northwestCorner: { latitude: latitude + 1, longitude: longitude - 1 },
-                  southeastCorner: { latitude: latitude - 1, longitude: longitude + 1 },
-                  filters: [
-                    {
-                      name: 'siteType',
-                      type: 'CHECKBOX',
-                      value: {
-                        '3rdPartyDestinationChargers': false,
-                        privateDestinationChargers: false,
-                        superchargerTeslaOnly: false,
-                        teslaDestinationChargers: false
-                      }
-                    }
-                  ],
-                  experience: 'NTSLA'
-                }
-              }
-            },
-            token
-          )
-          const sites = response?.data?.chargingNetwork?.siteList
-          if (Array.isArray(sites)) {
-            for (const entry of sites) {
-              if (!entry?.locationGUID || entry.siteType !== 'SITE_TYPE_SUPERCHARGER') continue
-              superchargers[entry.locationGUID] = {
-                location: entry.centroid,
-                locationGUID: entry.locationGUID,
-                ...(entry.trtId !== undefined && entry.trtId !== null ? { trtId: entry.trtId } : {}),
-                name: entry.localizedSiteName || entry.name,
-                power: entry.maxPowerKw,
-                stalls: entry.totalStalls,
-                type: entry.siteType,
-                access: entry.accessType
-              }
-            }
-          }
-        } catch (e) {
-          failedCalls += 1
-          if (!firstError) firstError = e
-          if (e.statusCode === 401 || (e.statusCode === 403 && Object.keys(superchargers).length === 0)) {
-            authError = e
-          }
-          console.error(`Error calling getSiteList (${latitude}, ${longitude}): ${e.message}`)
-        }
+  // Adaptive quadtree scan across all of Europe (35°N–71°N, 11°W–31°E).
+  // Coarse 6°×6° tiles skip sparse areas quickly and subdivide automatically
+  // whenever a tile approaches Tesla's 80-site response cap.
+  let queue = []
+  const initialStep = 6
+  for (let latMin = 35; latMin < 71; latMin += initialStep) {
+    for (let lngMin = -11; lngMin < 31; lngMin += initialStep) {
+      queue.push({
+        latMin,
+        latMax: Math.min(latMin + initialStep, 71),
+        lngMin,
+        lngMax: Math.min(lngMin + initialStep, 31)
       })
     }
   }
 
-  console.log(`Calling the site list API ${tasks.length} times...`)
+  let level = 0
+  while (queue.length > 0 && !authError) {
+    const nextQueue = []
+    console.log(`Quadtree level ${level}: querying ${queue.length} tiles...`)
 
-  await executeInChunk(tasks, 5, 150, () => Boolean(authError))
+    const tasks = queue.map((tile) => async () => {
+      if (authError) return
+      totalCalls += 1
+      const latMid = (tile.latMin + tile.latMax) / 2
+      const lngMid = (tile.lngMin + tile.lngMax) / 2
+
+      try {
+        const response = await apiCall(
+          `${domain}/api/graphql?deviceLanguage=en&deviceCountry=US&ttpLocale=en_US&operationName=getSiteList&screen=charging_nt_site_selection_screen`,
+          {
+            operationName: 'getSiteList',
+            query: GET_SITE_LIST_QUERY,
+            variables: {
+              siteFilter: {
+                userLocation: { latitude: latMid, longitude: lngMid },
+                northwestCorner: { latitude: tile.latMax, longitude: tile.lngMin },
+                southeastCorner: { latitude: tile.latMin, longitude: tile.lngMax },
+                filters: [
+                  {
+                    name: 'siteType',
+                    type: 'CHECKBOX',
+                    value: {
+                      '3rdPartyDestinationChargers': false,
+                      privateDestinationChargers: false,
+                      superchargerTeslaOnly: false,
+                      teslaDestinationChargers: false
+                    }
+                  }
+                ],
+                experience: 'NTSLA'
+              }
+            }
+          },
+          token
+        )
+
+        const sites = response?.data?.chargingNetwork?.siteList
+        if (Array.isArray(sites)) {
+          for (const entry of sites) {
+            if (!entry?.locationGUID || entry.siteType !== 'SITE_TYPE_SUPERCHARGER') continue
+            superchargers[entry.locationGUID] = {
+              location: entry.centroid,
+              locationGUID: entry.locationGUID,
+              ...(entry.trtId !== undefined && entry.trtId !== null ? { trtId: entry.trtId } : {}),
+              ...(entry.address?.country ? { country: entry.address.country } : {}),
+              ...(entry.address?.countryCode ? { countryCode: entry.address.countryCode } : {}),
+              name: entry.localizedSiteName || entry.name,
+              power: entry.maxPowerKw,
+              stalls: entry.totalStalls,
+              type: entry.siteType,
+              access: entry.accessType
+            }
+          }
+
+          const latSpan = tile.latMax - tile.latMin
+          const lngSpan = tile.lngMax - tile.lngMin
+          if (sites.length >= SITE_LIST_CAP_THRESHOLD && (latSpan > MIN_TILE_SIZE_DEG || lngSpan > MIN_TILE_SIZE_DEG)) {
+            nextQueue.push(
+              { latMin: tile.latMin, latMax: latMid, lngMin: tile.lngMin, lngMax: lngMid },
+              { latMin: tile.latMin, latMax: latMid, lngMin: lngMid, lngMax: tile.lngMax },
+              { latMin: latMid, latMax: tile.latMax, lngMin: tile.lngMin, lngMax: lngMid },
+              { latMin: latMid, latMax: tile.latMax, lngMin: lngMid, lngMax: tile.lngMax }
+            )
+          }
+        }
+      } catch (e) {
+        failedCalls += 1
+        if (!firstError) firstError = e
+        if (e.statusCode === 401 || (e.statusCode === 403 && Object.keys(superchargers).length === 0)) {
+          authError = e
+        }
+        console.error(`Error calling getSiteList (${tile.latMin}..${tile.latMax}, ${tile.lngMin}..${tile.lngMax}): ${e.message}`)
+      }
+    })
+
+    await executeInChunk(tasks, 5, 150, () => Boolean(authError))
+    queue = nextQueue
+    level += 1
+  }
 
   if (authError) {
     const message = `Aborting charger update due to authentication/authorization error: ${authError.message}`
@@ -309,10 +360,10 @@ const getSuperchargers = async (token, options = {}) => {
   }
 
   const foundCount = Object.keys(superchargers).length
-  console.log(`Found ${foundCount} superchargers (${failedCalls} failed API calls)`)
+  console.log(`Found ${foundCount} superchargers in ${totalCalls} API calls (${failedCalls} failed)`)
 
   if (foundCount === 0) {
-    const message = `Found 0 superchargers (${failedCalls}/${tasks.length} calls failed${firstError ? `; first error: ${firstError.message}` : ''}). Refusing to overwrite superchargers.json.`
+    const message = `Found 0 superchargers (${failedCalls}/${totalCalls} calls failed${firstError ? `; first error: ${firstError.message}` : ''}). Refusing to overwrite superchargers.json.`
     reportError(message)
     throw new Error(message)
   }
@@ -364,6 +415,7 @@ const getPrices = async (token, options = {}) => {
       const extracted = extractPricing(response?.data?.chargingNetwork?.site?.pricing)
       if (extracted) {
         superchargers[id].prices = extracted
+        superchargers[id].updatedAt = new Date().toISOString()
         updatedCount += 1
       } else {
         emptyCount += 1
@@ -383,7 +435,7 @@ const getPrices = async (token, options = {}) => {
 
   console.log(`Calling the pricing API ${tasks.length} times...`)
 
-  await executeInChunk(tasks, 5, 150, () => Boolean(authError))
+  await executeInChunk(tasks, 6, 150, () => Boolean(authError))
 
   if (authError) {
     const message = `Pricing update failed with authentication/authorization error: ${authError.message}. Refusing to overwrite superchargers-with-pricing.json.`

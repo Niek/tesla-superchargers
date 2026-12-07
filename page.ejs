@@ -128,12 +128,42 @@
       const maxPrice = averagePrice * 1.2 // 20% more expensive than average
       const index = Math.max(0, Math.min(Math.floor((numericValue - minPrice) / ((maxPrice - minPrice) / colorGradient.length)), colorGradient.length - 1))
       const color = colorGradientReversed[index] || colorGradientReversed[0]
-      cell.getElement().style.backgroundColor = color
-      cell.getElement().style.color = '#fff'
+      const el = cell.getElement()
+      el.style.backgroundColor = color
+      el.style.color = '#fff'
+
+      if (Array.isArray(priceInfo.tou) && priceInfo.tou.length > 0) {
+        const allTouRates = priceInfo.tou.flatMap(slot => slot.rates)
+        const minTou = Math.min(...allTouRates)
+        const maxTou = Math.max(...allTouRates)
+        const schedule = priceInfo.tou
+          .map(slot => `${slot.start}–${slot.end}: ${slot.rates.join('/')} ${currency} / ${metric}`)
+          .join('\n')
+        el.title = `Time-of-use rates:\n${schedule}`
+        if (minTou !== maxTou) {
+          return `${minTou} – ${maxTou} ${currency} / ${metric}`
+        }
+      }
+
       const minRate = Math.min(...values)
       const maxRate = Math.max(...values)
-      const displayValue = minRate === maxRate ? `${minRate}` : `${minRate} - ${maxRate}`
+      const displayValue = minRate === maxRate ? `${minRate}` : `${minRate} – ${maxRate}`
       return `${displayValue} ${currency} / ${metric}`
+    }
+
+    const priceSorter = (a, b) => {
+      const numA = Array.isArray(a) ? a[0] : Number(a)
+      const numB = Array.isArray(b) ? b[0] : Number(b)
+      return numA - numB
+    }
+
+    const updatedFormatter = (cell) => {
+      const iso = cell.getValue()
+      if (!iso) return ''
+      const date = new Date(iso)
+      if (Number.isNaN(date.getTime())) return iso
+      cell.getElement().title = date.toUTCString()
+      return iso.slice(0, 10)
     }
 
     const table = new Tabulator('#table', {
@@ -141,11 +171,12 @@
       data: <%- JSON.stringify(superchargers) %>,
       layout: 'fitColumns',
       columns: [
-        { title: 'Location', field: 'name', headerFilter: true, headerFilterPlaceholder:"Search for a supercharger name / location", widthGrow: 3 },
+        { title: 'Location', field: 'name', headerFilter: true, headerFilterPlaceholder: 'Search for a supercharger name / location', widthGrow: 3 },
         { title: 'Stalls', field: 'stalls', formatter: stallFormatter },
         { title: 'Power', field: 'power', formatter: powerFormatter },
-        { title: 'Pricing members', field: 'prices.member.rates', formatter: moneyFormatter, formatterParams: { type: 'member' } },
-        { title: 'Pricing others', field: 'prices.user.rates', formatter: moneyFormatter, formatterParams: { type: 'user' } }
+        { title: 'Pricing members', field: 'prices.member.rates', formatter: moneyFormatter, formatterParams: { type: 'member' }, sorter: priceSorter, widthGrow: 1.5 },
+        { title: 'Pricing others', field: 'prices.user.rates', formatter: moneyFormatter, formatterParams: { type: 'user' }, sorter: priceSorter, widthGrow: 1.5 },
+        { title: 'Updated', field: 'updatedAt', formatter: updatedFormatter }
       ]
     })
   </script>
